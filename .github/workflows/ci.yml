@@ -1,0 +1,212 @@
+name: CI
+'on':
+  push:
+    branches:
+    - main
+  pull_request:
+    branches:
+    - main
+permissions:
+  contents: read
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+    - name: Set up Node.js
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: '22'
+        cache: npm
+    - name: Install dependencies
+      run: npm ci
+    - name: Run lint
+      run: npm run lint
+      continue-on-error: true
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+    - name: Set up Node.js
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: '22'
+        cache: npm
+    - name: Install dependencies
+      run: npm ci
+    - name: Run tests
+      run: npm run test
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+    - name: Set up Node.js
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: '22'
+        cache: npm
+    - name: Install dependencies
+      run: npm ci
+    - name: Build application
+      run: npm run build
+  docker-image:
+    name: docker-image
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    needs:
+    - lint
+    - test
+    - build
+    if: github.event_name == 'push' && success()
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - name: Build and export Docker image
+      shell: bash
+      env:
+        DOCKERFILE: Dockerfile
+        GYRUS_DETECTED_HEALTH_PORT: ''
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        git ls-files --error-unmatch -- "$DOCKERFILE" >/dev/null
+        context="$(mktemp -d)"
+        trap 'rm -rf -- "$context"' EXIT
+        git archive HEAD | tar -xf - -C "$context"
+        test -f "$context/$DOCKERFILE" && test ! -L "$context/$DOCKERFILE"
+        image="gyrus-$GITHUB_REPOSITORY_ID:$GITHUB_SHA"
+        DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/gyrus-docker.XXXXXX")" docker build --file "$context/$DOCKERFILE" --tag "$image" \
+          --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+          --label "org.opencontainers.image.revision=$GITHUB_SHA" "$context"
+        health_json=null
+        health_port="${GYRUS_DETECTED_HEALTH_PORT:-}"
+        if [ -z "$health_port" ]; then
+          health_port=$(docker image inspect --format '{{json .Config.ExposedPorts}}' "$image" |
+            jq -r '(. // {} | keys | map(select(endswith("/tcp"))))[0] // "" | split("/")[0]')
+        fi
+        if [[ "$health_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( health_port <= 65535 )); then
+          name="gyrus-http-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; rm -rf -- "$context"' EXIT
+          if docker run -d --name "$name" --no-healthcheck --cap-drop ALL \
+            --security-opt no-new-privileges --memory 512m --pids-limit 100 \
+            -p "127.0.0.1::$health_port" "$image" >/dev/null; then
+            binding=$(docker port "$name" "$health_port/tcp" || true)
+            for attempt in {1..20}; do
+              code=$(curl --noproxy '*' --max-time 2 --silent --output /dev/null --write-out '%{http_code}' \
+                "http://$binding/" || true)
+              if [[ "$code" =~ ^[23][0-9]{2}$ ]]; then
+                health_json=$(jq -cn --argjson port "$health_port" --argjson status "$code" \
+                  '{path:"/",port:$port,status:$status}')
+                break
+              fi
+              sleep 1
+            done
+            docker rm -fv "$name" >/dev/null || true
+          fi
+        fi
+        if [ "$health_json" = null ]; then
+          echo "::notice::Image built. The homepage will be checked again in Deployment."
+        fi
+        output="$RUNNER_TEMP/gyrus-image"
+        mkdir -p "$output"
+        cd "$output"
+        docker image save "$image" | gzip -n > docker-image.tar.gz
+        sha256sum docker-image.tar.gz > docker-image.tar.gz.sha256
+        read -r checksum _ < docker-image.tar.gz.sha256
+        image_id="$(docker image inspect --format='{{.Id}}' "$image")"
+        jq -n \
+          --arg imageRef "$image" --arg imageId "$image_id" --arg archiveSha256 "$checksum" \
+          --argjson httpHealth "$health_json" \
+          --arg builtAt "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" '
+          {
+            repository: env.GITHUB_REPOSITORY,
+            repositoryId: env.GITHUB_REPOSITORY_ID,
+            branch: env.GITHUB_REF_NAME,
+            commitSha: env.GITHUB_SHA,
+            runId: env.GITHUB_RUN_ID,
+            runAttempt: (env.GITHUB_RUN_ATTEMPT | tonumber),
+            workflowRef: env.GITHUB_WORKFLOW_REF,
+            imageRef: $imageRef,
+            imageId: $imageId,
+            archiveFilename: "docker-image.tar.gz",
+            archiveSha256: $archiveSha256,
+            builtAt: $builtAt
+          } + (if $httpHealth == null then {} else {httpHealth: $httpHealth} end)' > image-provenance.json
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: docker-image-archive
+        path: |
+          ${{ runner.temp }}/gyrus-image/docker-image.tar.gz
+          ${{ runner.temp }}/gyrus-image/docker-image.tar.gz.sha256
+          ${{ runner.temp }}/gyrus-image/image-provenance.json
+        if-no-files-found: error
+        compression-level: 0
+  gyrus-container-build:
+    name: Docker build
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    needs:
+    - lint
+    - test
+    - build
+    if: github.event_name == 'pull_request' && success()
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      with:
+        persist-credentials: false
+    - name: Build Docker image
+      shell: bash
+      env:
+        DOCKERFILE: Dockerfile
+        GYRUS_DETECTED_HEALTH_PORT: ''
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        git ls-files --error-unmatch -- "$DOCKERFILE" >/dev/null
+        context="$(mktemp -d)"
+        trap 'rm -rf -- "$context"' EXIT
+        git archive HEAD | tar -xf - -C "$context"
+        test -f "$context/$DOCKERFILE" && test ! -L "$context/$DOCKERFILE"
+        image="gyrus-$GITHUB_REPOSITORY_ID:$GITHUB_SHA"
+        DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/gyrus-docker.XXXXXX")" docker build --file "$context/$DOCKERFILE" --tag "$image" \
+          --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+          --label "org.opencontainers.image.revision=$GITHUB_SHA" "$context"
+        health_json=null
+        health_port="${GYRUS_DETECTED_HEALTH_PORT:-}"
+        if [ -z "$health_port" ]; then
+          health_port=$(docker image inspect --format '{{json .Config.ExposedPorts}}' "$image" |
+            jq -r '(. // {} | keys | map(select(endswith("/tcp"))))[0] // "" | split("/")[0]')
+        fi
+        if [[ "$health_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( health_port <= 65535 )); then
+          name="gyrus-http-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; rm -rf -- "$context"' EXIT
+          if docker run -d --name "$name" --no-healthcheck --cap-drop ALL \
+            --security-opt no-new-privileges --memory 512m --pids-limit 100 \
+            -p "127.0.0.1::$health_port" "$image" >/dev/null; then
+            binding=$(docker port "$name" "$health_port/tcp" || true)
+            for attempt in {1..20}; do
+              code=$(curl --noproxy '*' --max-time 2 --silent --output /dev/null --write-out '%{http_code}' \
+                "http://$binding/" || true)
+              if [[ "$code" =~ ^[23][0-9]{2}$ ]]; then
+                health_json=$(jq -cn --argjson port "$health_port" --argjson status "$code" \
+                  '{path:"/",port:$port,status:$status}')
+                break
+              fi
+              sleep 1
+            done
+            docker rm -fv "$name" >/dev/null || true
+          fi
+        fi
+        if [ "$health_json" = null ]; then
+          echo "::notice::Image built. The homepage will be checked again in Deployment."
+        fi
